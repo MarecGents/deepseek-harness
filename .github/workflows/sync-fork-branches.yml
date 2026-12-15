@@ -1,6 +1,6 @@
-# Fork-only automation. This file is intentionally committed to the fork's master
-# branch, so the sync job merges upstream rather than force-pushing a bare mirror.
-# That preserves this workflow and any other fork-only work without writing upstream.
+# Fork-only automation. This file lives on the fork's default branch (master),
+# so the sync step merges upstream instead of force-pushing a bare mirror.
+# Merging preserves this workflow and other fork-only work; upstream is read-only.
 name: Sync fork branches
 
 on:
@@ -9,10 +9,7 @@ on:
     - cron: '17 19 * * *'
   workflow_dispatch:
 
-# Fork master is default-branch master; target is the existing remote branch
-# marecgents/tauri-v1. Scheduled runs always use the workflow on the default branch.
-permissions:
-  contents: write
+permissions: {}
 
 # Serialize schedule and manual dispatches; never cancel a push halfway through.
 concurrency:
@@ -20,86 +17,61 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sync-master:
-    name: Sync upstream master into fork master
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  sync:
+    name: Sync master, then merge it into marecgents/tauri-v1
+    if: github.repository == 'MarecGents/deepseek-harness' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM_URL: https://github.com/deepseek-ai/deepseek-harness.git
+      TARGET_BRANCH: marecgents/tauri-v1
+      GIT_TERMINAL_PROMPT: '0'
     steps:
-      - name: Check out fork master with history
-        uses: actions/checkout@v7.0.1
+      - name: Check out fork history without persisting credentials
+        # actions/checkout v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: master
           fetch-depth: 0
-          persist-credentials: true
+          persist-credentials: false
 
-      - name: Merge upstream/master into fork master
+      - name: Merge upstream/master into fork master, then fork master into target
         shell: bash
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
-          # Read upstream directly from the canonical repository, never from this fork.
-          git remote add upstream https://github.com/deepseek-ai/deepseek-harness.git
-          git fetch --no-tags origin +refs/heads/master:refs/remotes/origin/master
-          git fetch --no-tags upstream +refs/heads/master:refs/remotes/upstream/master
-          git checkout -B master refs/remotes/origin/master
+          # Upstream is read-only and anonymous: clear credential helpers for this fetch.
+          git -c credential.helper= fetch --no-tags "$UPSTREAM_URL" \
+            +refs/heads/master:refs/remotes/upstream/master
 
-          if git merge-base --is-ancestor refs/remotes/upstream/master HEAD; then
-              echo 'Fork master already contains upstream/master; nothing to push.'
-              exit 0
+          # Let the preinstalled gh CLI supply the job-scoped token only while needed.
+          gh auth setup-git --hostname github.com
+          git fetch --no-tags origin \
+            +refs/heads/master:refs/remotes/origin/master \
+            "+refs/heads/$TARGET_BRANCH:refs/remotes/origin/$TARGET_BRANCH"
+
+          # A) Preserve fork-only commits (including this workflow) by merging upstream.
+          # A conflicted merge exits non-zero and no push is attempted.
+          git switch -C master refs/remotes/origin/master
+          if ! git merge --no-ff --no-edit refs/remotes/upstream/master; then
+            echo '::error title=Upstream sync conflict::Fork master was not pushed. Resolve the merge conflict manually.'
+            git diff --name-only --diff-filter=U
+            exit 1
           fi
-
-          # Preserve fork-only commits (including this workflow) and upstream history.
-          # A conflicted merge exits non-zero and never reaches the push step.
-          if ! git merge --no-edit refs/remotes/upstream/master; then
-              echo '::error title=Upstream sync conflict::Fork master was not pushed. Resolve the merge conflict manually.'
-              git diff --name-only --diff-filter=U
-              exit 1
-          fi
-
-          # A plain push is intentionally non-force: reject if origin/master moved.
-          # Pushes authenticated with GITHUB_TOKEN do not trigger new workflow runs.
+          # Plain push, never force: a concurrently moved origin/master is not overwritten.
+          # Pushes authenticated with GITHUB_TOKEN do not retrigger workflows.
           git push origin HEAD:refs/heads/master
 
-  merge-master-into-tauri:
-    name: Merge fork master into marecgents/tauri-v1
-    needs: sync-master
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      TARGET_BRANCH: marecgents/tauri-v1
-    steps:
-      - name: Check out target branch with history
-        uses: actions/checkout@v7.0.1
-        with:
-          ref: marecgents/tauri-v1
-          fetch-depth: 0
-          persist-credentials: true
-
-      - name: Merge fork master into target branch
-        shell: bash
-        run: |
-          set -euo pipefail
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-
-          git fetch --no-tags origin \
-              +refs/heads/master:refs/remotes/origin/master \
-              +refs/heads/marecgents/tauri-v1:refs/remotes/origin/marecgents/tauri-v1
-          git checkout -B "$TARGET_BRANCH" "refs/remotes/origin/$TARGET_BRANCH"
-
-          if git merge-base --is-ancestor refs/remotes/origin/master HEAD; then
-              echo "$TARGET_BRANCH already contains fork master; nothing to push."
-              exit 0
+          # B) Runs only after A pushed successfully. Keep an explicit integration merge
+          # and preserve target-only commits; a conflict leaves the target remote untouched.
+          git switch -C "$TARGET_BRANCH" "refs/remotes/origin/$TARGET_BRANCH"
+          if ! git merge --no-ff --no-edit master; then
+            echo "::error title=Target merge conflict::Fork master was synced, but $TARGET_BRANCH was not pushed. Resolve the listed conflicts manually."
+            git diff --name-only --diff-filter=U
+            exit 1
           fi
-
-          # Keep an explicit branch-integration merge; target-only commits are preserved.
-          # A conflicted merge exits non-zero and never reaches the push step.
-          if ! git merge --no-ff --no-edit refs/remotes/origin/master; then
-              echo "::error title=Target merge conflict::Fork master was synced, but $TARGET_BRANCH was not pushed. Resolve the listed conflicts manually."
-              git diff --name-only --diff-filter=U
-              exit 1
-          fi
-
           git push origin "HEAD:refs/heads/$TARGET_BRANCH"

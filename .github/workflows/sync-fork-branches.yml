@@ -11,6 +11,10 @@ on:
 
 permissions: {}
 
+# Every repository workflow carries this optional switch (checked by ci-workflow.spec.ts).
+env:
+  DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: ${{ vars.DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER }}
+
 # Serialize schedule and manual dispatches; never cancel a push halfway through.
 concurrency:
   group: sync-fork-branches
@@ -23,9 +27,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
-      contents: write
+      contents: read
     env:
-      GH_TOKEN: ${{ github.token }}
       UPSTREAM_URL: https://github.com/deepseek-ai/deepseek-harness.git
       TARGET_BRANCH: marecgents/tauri-v1
       GIT_TERMINAL_PROMPT: '0'
@@ -39,8 +42,16 @@ jobs:
 
       - name: Merge upstream/master into fork master, then fork master into target
         shell: bash
+        env:
+          # GITHUB_TOKEN cannot update workflow files. The repository secret must
+          # grant Contents and Workflows write (prefer a fine-grained PAT for this repo).
+          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN }}
         run: |
           set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo '::error title=Missing FORK_SYNC_TOKEN::Add a repository Actions secret with Contents and Workflows write access.'
+            exit 1
+          fi
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
@@ -57,19 +68,19 @@ jobs:
           # A) Preserve fork-only commits (including this workflow) by merging upstream.
           # A conflicted merge exits non-zero and no push is attempted.
           git switch -C master refs/remotes/origin/master
-          if ! git merge --no-ff --no-edit refs/remotes/upstream/master; then
+          if ! git merge --no-ff -m 'Merge upstream/master into fork master [skip ci]' refs/remotes/upstream/master; then
             echo '::error title=Upstream sync conflict::Fork master was not pushed. Resolve the merge conflict manually.'
             git diff --name-only --diff-filter=U
             exit 1
           fi
           # Plain push, never force: a concurrently moved origin/master is not overwritten.
-          # Pushes authenticated with GITHUB_TOKEN do not retrigger workflows.
+          # [skip ci] suppresses inherited push-triggered workflows when the PAT pushes.
           git push origin HEAD:refs/heads/master
 
           # B) Runs only after A pushed successfully. Keep an explicit integration merge
           # and preserve target-only commits; a conflict leaves the target remote untouched.
           git switch -C "$TARGET_BRANCH" "refs/remotes/origin/$TARGET_BRANCH"
-          if ! git merge --no-ff --no-edit master; then
+          if ! git merge --no-ff -m "Merge fork master into $TARGET_BRANCH [skip ci]" master; then
             echo "::error title=Target merge conflict::Fork master was synced, but $TARGET_BRANCH was not pushed. Resolve the listed conflicts manually."
             git diff --name-only --diff-filter=U
             exit 1
